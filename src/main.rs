@@ -158,6 +158,9 @@ cannot change accounts again; start a new conversation for another account.")]
         /// Poll the API right now instead of reading the router's last observation
         #[arg(long)]
         live: bool,
+        /// Print a JSON array instead of the human listing
+        #[arg(long)]
+        json: bool,
     },
     /// Poll/report account usage and serve existing proxy sessions
     Start,
@@ -309,7 +312,7 @@ fn main() -> Result<()> {
         Commands::List => commands::list(),
         Commands::Whoami => commands::whoami(),
         Commands::Refresh => commands::refresh(),
-        Commands::Usage { live } => commands::usage(live),
+        Commands::Usage { live, json } => commands::usage(live, json),
         Commands::Start => proxy::run(),
         Commands::Run { account, args } => borrow::dispatch(args, account.as_deref(), false, true),
         Commands::Sessions => launch::sessions(),

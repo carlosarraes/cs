@@ -65,7 +65,7 @@ cs del work              # forget an alias (does not log you out)
 cs whoami                # show the live signed-in account
 cs refresh               # after a `/login` outside cs, update the saved credentials
 cs switch next           # switch to the least-used (5h) account
-cs usage [--live]        # every account's 5h/7d usage and live session counts
+cs usage [--live] [--json] # every account's 5h/7d usage and live session counts
 
 cs snapshot              # save the set of open Claude sessions (see below)
 cs snapshot restore      # after a reboot: reopen them all in tmux
@@ -82,7 +82,7 @@ cs snapshot restore      # after a reboot: reopen them all in tmux
 | `cs whoami` | Show the live signed-in account |
 | `cs refresh` | Re-capture the live credentials into the alias they belong to |
 | `cs switch next` | Activate the least-used (5h) account |
-| `cs usage [--live]` | Show subscription quotas; `--live` refreshes now |
+| `cs usage [--live] [--json]` | Show subscription quotas; `--live` refreshes now, `--json` prints a JSON array |
 | `cs snapshot` | Save the currently-open Claude sessions (`list`/`restore`/`del` manage them) |
 | `cs run [--account <alias-or-email>] [-- <claude args>]` | Launch a native Claude conversation with automatic selection or an explicit account |
 | `cs sessions` | List live managed conversations and accounts |

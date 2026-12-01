@@ -289,18 +289,7 @@ pub fn format_lines_with_counts(
     obs.accounts
         .iter()
         .map(|(alias, e)| {
-            let is_current = obs.current.as_deref() == Some(alias.as_str());
-            let since = if is_current {
-                match obs.current_since {
-                    Some(t) => format!("manual login {}", fmt_duration(now - t)),
-                    None => "manual login".into(),
-                }
-            } else {
-                match e.last_active_at {
-                    Some(t) => format!("last manual login {} ago", fmt_duration(now - t)),
-                    None => "not selected manually".into(),
-                }
-            };
+            let since = last_login(obs, alias, e, now);
             let mut parts = match &e.reading {
                 Reading::Known(u) => {
                     let mut p = vec![u
@@ -343,6 +332,55 @@ pub fn format_lines_with_counts(
             format!("{:<width$}  {}", labels[alias], parts.join(" · "))
         })
         .collect()
+}
+
+fn last_login(obs: &Observation, alias: &str, e: &Entry, now: i64) -> String {
+    if obs.current.as_deref() == Some(alias) {
+        match obs.current_since {
+            Some(t) => format!("manual login {}", fmt_duration(now - t)),
+            None => "manual login".into(),
+        }
+    } else {
+        match e.last_active_at {
+            Some(t) => format!("last manual login {} ago", fmt_duration(now - t)),
+            None => "not selected manually".into(),
+        }
+    }
+}
+
+/// Machine-readable form of [`format_lines_with_counts`]: one object per alias.
+/// Unknown readings report `last_known` windows (if any) plus an `error`.
+pub fn format_json(obs: &Observation, now: i64, counts: &BTreeMap<String, usize>) -> Value {
+    let window = |w: Option<&Window>| match w {
+        Some(w) => serde_json::json!({"pct": w.utilization, "resets_at": w.resets_at}),
+        None => Value::Null,
+    };
+    let rows = obs
+        .accounts
+        .iter()
+        .map(|(alias, e)| {
+            let (usage, error) = match &e.reading {
+                Reading::Known(u) => (Some(u), None),
+                Reading::Unknown { reason } => {
+                    (e.last_known.as_ref().map(|(u, _)| u), Some(reason))
+                }
+            };
+            let mut row = serde_json::json!({
+                "alias": alias,
+                "sessions": counts.get(alias).copied().unwrap_or(0),
+                "windows": {
+                    "5h": window(usage.and_then(|u| u.five_hour.as_ref())),
+                    "7d": window(usage.and_then(|u| u.seven_day.as_ref())),
+                },
+                "last_login": last_login(obs, alias, e, now),
+            });
+            if let Some(reason) = error {
+                row["error"] = reason.clone().into();
+            }
+            row
+        })
+        .collect();
+    Value::Array(rows)
 }
 
 /// `usage.json` lives beside `state.json`.
@@ -1002,6 +1040,150 @@ mod tests {
             lines[1].contains("last manual login 3h00m ago"),
             "{}",
             lines[1]
+        );
+    }
+
+    fn json_fixture(now: i64) -> Observation {
+        let mut obs = Observation {
+            observed_at: now,
+            current: Some("cur".into()),
+            current_since: Some(now - 3 * 3600),
+            ..Default::default()
+        };
+        obs.accounts.insert(
+            "cur".into(),
+            Entry::new(Reading::Known(parse_usage(FIXTURE).unwrap()), now),
+        );
+        obs.accounts.insert(
+            "idle".into(),
+            Entry {
+                last_active_at: Some(now - 2 * 3600),
+                ..Entry::new(
+                    Reading::Known(Usage {
+                        five_hour: None,
+                        seven_day: Some(Window {
+                            utilization: 58.,
+                            resets_at: None,
+                        }),
+                    }),
+                    now,
+                )
+            },
+        );
+        obs.accounts.insert(
+            "never".into(),
+            Entry {
+                last_known: Some((
+                    Usage {
+                        five_hour: Some(Window {
+                            utilization: 79.,
+                            resets_at: Some("2026-12-01T20:00:00Z".into()),
+                        }),
+                        seven_day: None,
+                    },
+                    now - 600,
+                )),
+                ..Entry::new(
+                    Reading::Unknown {
+                        reason: "token rejected (401)".into(),
+                    },
+                    now,
+                )
+            },
+        );
+        obs.accounts.insert(
+            "gone".into(),
+            Entry::new(
+                Reading::Unknown {
+                    reason: TOKEN_EXPIRED.into(),
+                },
+                now,
+            ),
+        );
+        obs
+    }
+
+    #[test]
+    fn json_lists_sessions_and_maps_windows() {
+        let now = 1_000_000;
+        let obs = json_fixture(now);
+        let counts = BTreeMap::from([("cur".into(), 1), ("idle".into(), 3)]);
+        let v = format_json(&obs, now, &counts);
+        let rows = v.as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        let row = |alias: &str| rows.iter().find(|r| r["alias"] == alias).unwrap().clone();
+
+        let cur = row("cur");
+        assert_eq!(cur["sessions"], 1);
+        assert_eq!(
+            cur["windows"],
+            json!({
+                "5h": {"pct": 5.0, "resets_at": FIXTURE_RESET},
+                "7d": {"pct": 0.0, "resets_at": "2026-08-30T04:00:00.188701+00:00"},
+            })
+        );
+        assert!(cur.get("error").is_none());
+
+        let idle = row("idle");
+        assert_eq!(idle["sessions"], 3);
+        assert_eq!(
+            idle["windows"],
+            json!({"5h": null, "7d": {"pct": 58.0, "resets_at": null}})
+        );
+        assert_eq!(row("never")["sessions"], 0);
+    }
+
+    #[test]
+    fn json_last_login_matches_human_listing() {
+        let now = 1_000_000;
+        let obs = json_fixture(now);
+        let v = format_json(&obs, now, &BTreeMap::new());
+        let lines = format_lines(&obs, now);
+        let expected = [
+            ("cur", "manual login 3h00m"),
+            ("gone", "not selected manually"),
+            ("idle", "last manual login 2h00m ago"),
+            ("never", "not selected manually"),
+        ];
+        for ((alias, phrase), (row, line)) in expected
+            .iter()
+            .zip(v.as_array().unwrap().iter().zip(&lines))
+        {
+            assert_eq!(row["alias"], *alias);
+            assert_eq!(row["last_login"], *phrase);
+            assert!(line.contains(&format!("· {phrase}")), "{line}");
+        }
+    }
+
+    #[test]
+    fn json_unknown_reading_uses_last_known_and_sets_error() {
+        let now = 1_000_000;
+        let v = format_json(&json_fixture(now), now, &BTreeMap::new());
+        let rows = v.as_array().unwrap();
+        let never = rows.iter().find(|r| r["alias"] == "never").unwrap();
+        assert_eq!(never["error"], "token rejected (401)");
+        assert_eq!(
+            never["windows"],
+            json!({"5h": {"pct": 79.0, "resets_at": "2026-12-01T20:00:00Z"}, "7d": null})
+        );
+        let gone = rows.iter().find(|r| r["alias"] == "gone").unwrap();
+        assert_eq!(gone["error"], TOKEN_EXPIRED);
+        assert_eq!(gone["windows"], json!({"5h": null, "7d": null}));
+    }
+
+    #[test]
+    fn human_listing_is_unchanged_by_json_support() {
+        let now = parse_rfc3339(FIXTURE_RESET).unwrap() - 3600;
+        let counts = BTreeMap::from([("cur".into(), 1), ("idle".into(), 3)]);
+        let lines = format_lines_with_counts(&json_fixture(now), now, false, &counts);
+        assert_eq!(
+            lines,
+            [
+                "cur (1)    5h 5% (resets 1h00m) · 7d 0% (resets 6d9h) · manual login 3h00m",
+                "gone (0)   ?? token expired · not selected manually",
+                "idle (3)   5h — · 7d 58% · last manual login 2h00m ago",
+                "never (0)  5h 79% · as of 10m ago · ?? token rejected (401) · not selected manually",
+            ]
         );
     }
 

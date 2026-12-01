@@ -685,8 +685,8 @@ pub fn renew_native_account_within(alias: &str, email: &str, margin_ms: i64) -> 
 }
 
 /// Show every Claude account's 5h/7d usage — from the daemon's last observation,
-/// or polled right now with `--live`.
-pub fn usage(live: bool) -> Result<()> {
+/// or polled right now with `--live`; `--json` prints a JSON array instead.
+pub fn usage(live: bool, json: bool) -> Result<()> {
     let now = usage::now();
     let previous = Observation::load()?;
     let mut obs = if live {
@@ -727,6 +727,13 @@ pub fn usage(live: bool) -> Result<()> {
     }
     obs.save()?;
     let counts = crate::routing::store::Store::default_path()?.update(|s| Ok(s.counts()))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&usage::format_json(&obs, now, &counts))?
+        );
+        return Ok(());
+    }
     for line in usage::format_lines_with_counts(&obs, now, usage::colors_enabled(), &counts) {
         println!("{line}");
     }
