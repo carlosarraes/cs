@@ -330,12 +330,23 @@ cs logs -f
 The service polls saved accounts with backoff. Managed launches also maintain
 credentials without requiring the service. Renewal preserves the selected account;
 it never switches identity. To avoid competing refresh-token rotations, renewal
-pauses for the shared login while unmanaged Claude processes may own its grant.
-Other saved accounts renew independently; identifying the shared login does not
+pauses for the shared login while a Claude session that cs did not start (not
+through `cs run` or `cs t3-claude`) uses it, since renewing would log that session out:
+
+```text
+cs: account "work": credential renewal is paused (your login has not expired, 9m left).
+  A Claude session that cs did not start is using this account's login, and renewing now would log it out:
+    pid 2369  "ENG-5800"  /home/me/src/app
+  cs renews it by itself once that session exits. To renew now: close it, then run `cs refresh`.
+  To keep working in it, restart it through cs: `cs run -- --resume <session id>`.
+```
+
+`cs run` prints this once per set of blocking sessions, again only when that set changes
+or after a renewal succeeded in between; `cs logs` records a one-line summary each time it
+prints. Other saved accounts renew independently; identifying the shared login does not
 require an unlocked Keychain. If both the shared identity and credentials are
 unavailable, renewal pauses instead of guessing. A near-expiry renewal failure names the account on
-stderr. Close unmanaged processes or renew their login and run `cs refresh` if
-needed. Do not give the same saved refresh grant to an independent credential manager;
+stderr. Do not give the same saved refresh grant to an independent credential manager;
 it cannot participate in cs's locks.
 An already-started renewal can finish persisting its token after its conversation
 exits; closing a conversation does not cancel a grant exchange midway.
