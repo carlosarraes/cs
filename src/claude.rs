@@ -448,17 +448,24 @@ pub(crate) mod macos {
     }
 }
 
-/// PIDs of live Claude Code sessions, found via `~/.claude/sessions/*.json`
-/// (each carries a `pid`) cross-checked for liveness with `kill(pid, 0)`.
-pub fn running_pids() -> Vec<i64> {
-    let mut pids = Vec::new();
-    let dir = match config_home() {
-        Ok(h) => h.join("sessions"),
-        Err(_) => return pids,
+/// A live Claude Code session from `~/.claude/sessions/<pid>.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveSession {
+    pub pid: i64,
+    pub session_id: Option<String>,
+    pub name: Option<String>,
+    pub cwd: Option<String>,
+}
+
+/// Live Claude Code sessions, found via `~/.claude/sessions/*.json` (each carries a `pid`)
+/// cross-checked for liveness with `kill(pid, 0)`.
+pub fn live_sessions() -> Vec<LiveSession> {
+    let mut sessions = Vec::new();
+    let Ok(dir) = config_home().map(|h| h.join("sessions")) else {
+        return sessions;
     };
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(_) => return pids,
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return sessions;
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -471,13 +478,29 @@ pub fn running_pids() -> Vec<i64> {
         let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
-        if let Some(pid) = v.get("pid").and_then(|p| p.as_i64()) {
+        let text = |key: &str| {
+            v.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        };
+        if let Some(pid) = v.get("pid").and_then(Value::as_i64) {
             if pid_alive(pid) {
-                pids.push(pid);
+                sessions.push(LiveSession {
+                    pid,
+                    session_id: text("sessionId"),
+                    name: text("name"),
+                    cwd: text("cwd"),
+                });
             }
         }
     }
-    pids
+    sessions
+}
+
+/// PIDs of live Claude Code sessions; see `live_sessions`.
+pub fn running_pids() -> Vec<i64> {
+    live_sessions().into_iter().map(|s| s.pid).collect()
 }
 
 /// Whether a process is alive, via `kill(pid, 0)` — works on Linux and macOS.

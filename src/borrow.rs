@@ -111,7 +111,7 @@ fn grant_for(
     if let Err(error) =
         crate::commands::renew_native_account_within(alias, &account.email, LEND_RENEW_MARGIN_MS)
     {
-        eprintln!("cs: lend: {alias}: credential renewal unavailable: {error}");
+        eprintln!("cs: lend: {}", crate::renewal::unavailable(alias, &error));
     }
     let saved = state::State::load()?;
     let mut account = saved

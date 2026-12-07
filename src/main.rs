@@ -317,7 +317,7 @@ fn main() -> Result<()> {
         Commands::Run { account, args } => borrow::dispatch(args, account.as_deref(), false, true),
         Commands::Sessions => launch::sessions(),
         Commands::NativeEvent => launch::native_event(),
-        Commands::NativeMaintain { alias, email } => native::maintain_account(&alias, &email),
+        Commands::NativeMaintain { alias, email } => native::maintain_command(&alias, &email),
         Commands::Logs { follow } => daemon::logs(follow),
         Commands::Daemon {
             command: DaemonCommands::Install,

@@ -96,7 +96,10 @@ pub fn credential_lock() -> Result<state::LockGuard> {
     )
 }
 
-pub fn unmanaged_claude_running() -> bool {
+/// Live Claude sessions on the shared login that no cs lease accounts for, sorted by pid.
+/// `cs run` and `cs t3-claude` record their Claude pid in a lease; anything else is a session
+/// cs did not start and cannot hand a renewed grant to.
+pub fn unmanaged_claude() -> Vec<claude::LiveSession> {
     let managed = Store::default_path()
         .and_then(|store| {
             store.update(|s| {
@@ -107,9 +110,13 @@ pub fn unmanaged_claude_running() -> bool {
             })
         })
         .unwrap_or_default();
-    claude::running_pids()
-        .iter()
-        .any(|pid| !managed.contains(pid))
+    let mut sessions: Vec<_> = claude::live_sessions()
+        .into_iter()
+        .filter(|s| !managed.contains(&s.pid))
+        .collect();
+    sessions.sort_by_key(|s| s.pid);
+    sessions.dedup_by_key(|s| s.pid);
+    sessions
 }
 
 /// Idle due time for the current account. With live sessions it renews only within
@@ -141,6 +148,10 @@ fn renew_current_with(
 pub fn log_renewal_failure(alias: &str, error: &anyhow::Error) {
     // A failed exchange attempt already logged itself with its reason.
     if error.downcast_ref::<renewal::Failed>().is_some() {
+        return;
+    }
+    if let Some(blocked) = error.downcast_ref::<renewal::Blocked>() {
+        crate::daemon::log("credentials", &blocked.summary());
         return;
     }
     // cs composes renewal errors; OAuth HTTP failures include only status and

@@ -328,7 +328,7 @@ fn run_utility(args: Vec<OsString>, requested: Option<&str>) -> Result<()> {
         return Ok(());
     }
     crate::commands::renew_native_account(alias, &account.email)
-        .with_context(|| format!("{alias}: credentials unavailable; no fallback"))?;
+        .with_context(|| format!("account \"{alias}\": credentials unavailable; no fallback"))?;
     let updated = state::State::load()?;
     let current = updated
         .claude()
@@ -432,7 +432,7 @@ fn checked_destination(name: &str) -> Result<(String, state::Account)> {
         return Ok((alias.into(), account.clone()));
     }
     if let Err(error) = crate::commands::renew_native_account(alias, &account.email) {
-        eprintln!("cs: {alias}: credential renewal unavailable: {error}");
+        eprintln!("cs: {}", crate::renewal::unavailable(alias, &error));
     }
     let saved = state::State::load()?;
     let (alias, account) = resolve_account(&saved, name)?;
@@ -547,6 +547,7 @@ fn supervise(
         let mut active_email = email.to_string();
         let mut last_sync = Instant::now();
         let mut renewal: Option<std::process::Child> = None;
+        let mut renewal_notice: Option<String> = None;
         let mut stopping: Option<Instant> = None;
         let mut terminating = false;
         let mut moving: Option<MovePreparation> = None;
@@ -641,14 +642,21 @@ fn supervise(
                 }
             }
             if let Some(task) = renewal.as_mut() {
-                if task.try_wait()?.is_some() { renewal = None; }
+                if task.try_wait()?.is_some() {
+                    use std::io::Read;
+                    let mut out = String::new();
+                    if let Some(mut stdout) = task.stdout.take() { let _ = stdout.read_to_string(&mut out); }
+                    renewal_notice = crate::native::notice_shown(&out);
+                    renewal = None;
+                }
             }
             if renew_credentials && last_sync.elapsed() >= Duration::from_secs(30) && renewal.is_none() && stopping.is_none() && moving.is_none() {
                 use std::os::unix::process::CommandExt;
                 // Finish persisting a rotating grant even if the conversation exits meanwhile.
                 renewal = Some(std::process::Command::new(std::env::current_exe()?)
                     .args(["native-maintain", &active_alias, &active_email])
-                    .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+                    .env(crate::native::NOTICE_SEEN_ENV, renewal_notice.as_deref().unwrap_or(""))
+                    .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped())
                     .process_group(0).spawn()?);
                 last_sync = Instant::now();
             }

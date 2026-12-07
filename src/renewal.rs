@@ -108,6 +108,128 @@ impl fmt::Display for Failed {
     }
 }
 
+/// Renewal of a shared login refused because Claude sessions cs did not start use it. Rotating
+/// the grant would spend the refresh token those sessions hold and log them out, so cs waits
+/// for them to exit (or to renew the login themselves). `Display` is the full user-facing notice.
+#[derive(Debug)]
+pub struct Blocked {
+    pub alias: String,
+    pub left_ms: i64,
+    pub sessions: Vec<crate::claude::LiveSession>,
+}
+
+const BLOCKED_LISTED: usize = 5;
+
+impl Blocked {
+    /// Identifies the set of blocking processes, so a notice repeats only when it changes.
+    pub fn key(&self) -> String {
+        let mut pids: Vec<_> = self.sessions.iter().map(|s| s.pid).collect();
+        pids.sort_unstable();
+        pids.iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// One line for `cs logs`.
+    pub fn summary(&self) -> String {
+        let listed: Vec<_> = self
+            .sessions
+            .iter()
+            .take(BLOCKED_LISTED)
+            .map(|s| {
+                format!(
+                    "pid {} ({})",
+                    s.pid,
+                    s.cwd.as_deref().unwrap_or("cwd unknown")
+                )
+            })
+            .collect();
+        let more = self.sessions.len().saturating_sub(BLOCKED_LISTED);
+        let login = if self.left_ms > 0 {
+            "login not expired"
+        } else {
+            "token expired, those sessions renew it themselves"
+        };
+        format!(
+            "account \"{}\": credential renewal paused, {login}; in use by Claude sessions cs did not start: {}{}",
+            self.alias,
+            listed.join(", "),
+            if more > 0 { format!(", +{more} more") } else { String::new() }
+        )
+    }
+}
+
+impl fmt::Display for Blocked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let one = self.sessions.len() == 1;
+        let status = if self.left_ms > 0 {
+            format!(
+                "your login has not expired, {}m left",
+                self.left_ms / 60_000
+            )
+        } else {
+            let who = if one {
+                "session below renews"
+            } else {
+                "sessions below renew"
+            };
+            format!("not a problem with your login: the {who} it when next used")
+        };
+        writeln!(
+            f,
+            "account \"{}\": credential renewal is paused ({status}).",
+            self.alias
+        )?;
+        if one {
+            writeln!(f, "  A Claude session that cs did not start is using this account's login, and renewing now would log it out:")?;
+        } else {
+            writeln!(f, "  {} Claude sessions that cs did not start are using this account's login, and renewing now would log them out:", self.sessions.len())?;
+        }
+        for s in self.sessions.iter().take(BLOCKED_LISTED) {
+            write!(f, "    pid {}", s.pid)?;
+            if let Some(name) = &s.name {
+                write!(f, "  {name:?}")?;
+            }
+            write!(f, "  {}", s.cwd.as_deref().unwrap_or("(cwd unknown)"))?;
+            if let Some(id) = s.session_id.as_deref().filter(|_| !one) {
+                write!(f, "  session {id}")?;
+            }
+            writeln!(f)?;
+        }
+        let more = self.sessions.len().saturating_sub(BLOCKED_LISTED);
+        if more > 0 {
+            writeln!(f, "    +{more} more")?;
+        }
+        let (that, them) = if one {
+            ("that session exits", "it")
+        } else {
+            ("those sessions exit", "them")
+        };
+        write!(f, "  cs renews it by itself once {that}. To renew now: close {them}, then run `cs refresh`.")?;
+        let ids: Vec<_> = self
+            .sessions
+            .iter()
+            .filter_map(|s| s.session_id.as_deref())
+            .collect();
+        match ids.as_slice() {
+            [] => Ok(()),
+            [id] if one => write!(f, "\n  To keep working in it, restart it through cs: `cs run -- --resume {id}`."),
+            _ => write!(f, "\n  To keep working in one, restart it through cs: `cs run -- --resume <session id>` with its session id above."),
+        }
+    }
+}
+
+impl std::error::Error for Blocked {}
+
+/// The line to print when a renewal attempt before some other action fails.
+pub fn unavailable(alias: &str, error: &anyhow::Error) -> String {
+    match error.downcast_ref::<Blocked>() {
+        Some(blocked) => blocked.to_string(),
+        None => format!("account \"{alias}\": credential renewal unavailable: {error:#}"),
+    }
+}
+
 /// Mark and log a failed rotation. Errors here never include token material: cs composes them,
 /// and OAuth HTTP failures carry only the status and error code.
 pub fn failed(alias: &str, reason: Reason, error: anyhow::Error) -> anyhow::Error {
@@ -182,6 +304,81 @@ mod tests {
         let counts = BTreeMap::from([("a".to_string(), 3)]);
         assert_eq!(sessions_in(Some(&counts), "a"), Sessions::Known(3));
         assert_eq!(sessions_in(Some(&counts), "b"), Sessions::Known(0));
+    }
+
+    fn session(pid: i64, id: Option<&str>, name: Option<&str>) -> crate::claude::LiveSession {
+        crate::claude::LiveSession {
+            pid,
+            session_id: id.map(String::from),
+            name: name.map(String::from),
+            cwd: Some(format!("/work/repo-{pid}")),
+        }
+    }
+
+    #[test]
+    fn blocked_notice_names_the_account_session_and_next_steps() {
+        let blocked = Blocked {
+            alias: "carraes".into(),
+            left_ms: 9 * MIN + 30_000,
+            sessions: vec![session(2369, Some("0b6d-root"), Some("ENG-5800"))],
+        };
+        assert_eq!(
+            blocked.to_string(),
+            "account \"carraes\": credential renewal is paused (your login has not expired, 9m left).
+  A Claude session that cs did not start is using this account's login, and renewing now would log it out:
+    pid 2369  \"ENG-5800\"  /work/repo-2369
+  cs renews it by itself once that session exits. To renew now: close it, then run `cs refresh`.
+  To keep working in it, restart it through cs: `cs run -- --resume 0b6d-root`."
+        );
+        let anonymous = Blocked {
+            sessions: vec![session(2369, None, None)],
+            ..blocked
+        };
+        let text = anonymous.to_string();
+        assert!(text.contains("    pid 2369  /work/repo-2369\n"), "{text}");
+        assert!(!text.contains("--resume"), "{text}");
+    }
+
+    #[test]
+    fn blocked_notice_lists_several_sessions_up_to_five() {
+        let sessions = (1..=7)
+            .map(|pid| session(100 + pid, Some(&format!("root-{pid}")), None))
+            .collect();
+        let blocked = Blocked {
+            alias: "work".into(),
+            left_ms: -MIN,
+            sessions,
+        };
+        let text = blocked.to_string();
+        assert!(
+            text.starts_with(
+                "account \"work\": credential renewal is paused (not a problem with your login"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("7 Claude sessions that cs did not start are using this account's login, and renewing now would log them out:"), "{text}");
+        assert!(
+            text.contains("    pid 101  /work/repo-101  session root-1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("    pid 105  /work/repo-105  session root-5\n    +2 more\n"),
+            "{text}"
+        );
+        assert!(!text.contains("pid 106"), "{text}");
+        assert!(text.contains("close them, then run `cs refresh`"), "{text}");
+        assert!(
+            text.contains("`cs run -- --resume <session id>` with its session id above"),
+            "{text}"
+        );
+        assert_eq!(blocked.key(), "101,102,103,104,105,106,107");
+        assert_eq!(
+            blocked.summary(),
+            "account \"work\": credential renewal paused, token expired, those sessions renew it themselves; \
+             in use by Claude sessions cs did not start: \
+             pid 101 (/work/repo-101), pid 102 (/work/repo-102), pid 103 (/work/repo-103), \
+             pid 104 (/work/repo-104), pid 105 (/work/repo-105), +2 more"
+        );
     }
 
     #[test]

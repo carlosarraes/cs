@@ -670,8 +670,16 @@ pub fn renew_native_account_within(alias: &str, email: &str, margin_ms: i64) -> 
     {
         return Err(anyhow!("{alias}: shared login credentials are unavailable or changed; refusing to rotate a different login's grant"));
     }
-    if shared && crate::accounts::unmanaged_claude_running() {
-        return Err(anyhow!("{alias}: the shared login is owned by an unmanaged Claude process; waiting for its credential renewal"));
+    if shared {
+        let sessions = crate::accounts::unmanaged_claude();
+        if !sessions.is_empty() {
+            return Err(renewal::Blocked {
+                alias: alias.to_string(),
+                left_ms: reason.left_ms,
+                sessions,
+            }
+            .into());
+        }
     }
     // Verify write access before rotating the grant shared with the native login.
     if shared {

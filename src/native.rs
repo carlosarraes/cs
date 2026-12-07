@@ -189,9 +189,15 @@ pub fn maintain_account(alias: &str, email: &str) -> Result<()> {
     let profile = profile_path(alias)?;
     require_profile_identity(&profile, email)?;
     let _ = crate::commands::refresh_current_if_stale();
-    crate::commands::renew_native_account(alias, email)
-        .inspect_err(|error| crate::accounts::log_renewal_failure(alias, error))
-        .with_context(|| format!("{alias}: credential renewal unavailable"))?;
+    if let Err(error) = crate::commands::renew_native_account(alias, email) {
+        if error.is::<crate::renewal::Blocked>() {
+            return Err(error);
+        }
+        crate::accounts::log_renewal_failure(alias, &error);
+        return Err(error.context(format!(
+            "account \"{alias}\": credential renewal unavailable"
+        )));
+    }
     let _credentials = crate::accounts::credential_lock()?;
     let accounts = state::State::load()?;
     let account = accounts
@@ -205,6 +211,39 @@ pub fn maintain_account(alias: &str, email: &str) -> Result<()> {
     let _profile = crate::renewal::profile_lock(alias)?;
     require_profile_identity(&profile, email)?;
     sync_credentials(&profile, &account.data["claudeAiOauth"])
+}
+
+/// Environment variable through which `cs run` tells `cs native-maintain` which blocked-renewal
+/// notice it already showed.
+pub const NOTICE_SEEN_ENV: &str = "CS_RENEWAL_NOTICE_SEEN";
+const NOTICE_MARKER: &str = "cs-renewal-blocked: ";
+
+/// `cs native-maintain`: run by `cs run` every 30 seconds with stderr on the user's terminal.
+/// A blocked renewal prints its notice only when the set of blocking processes differs from
+/// the one in `NOTICE_SEEN_ENV`, and reports the current set on stdout for the next run.
+pub fn maintain_command(alias: &str, email: &str) -> Result<()> {
+    let Err(error) = maintain_account(alias, email) else {
+        return Ok(());
+    };
+    let Some(blocked) = error.downcast_ref::<crate::renewal::Blocked>() else {
+        return Err(error);
+    };
+    let key = blocked.key();
+    if std::env::var(NOTICE_SEEN_ENV).ok().as_deref() != Some(key.as_str()) {
+        crate::daemon::record("credentials", &blocked.summary());
+        eprintln!("cs: {blocked}");
+    }
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{NOTICE_MARKER}{key}");
+    std::process::exit(1);
+}
+
+/// The blocked-renewal notice a finished `cs native-maintain` reported, if any.
+pub fn notice_shown(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(NOTICE_MARKER))
+        .map(String::from)
 }
 
 fn require_profile_identity(profile: &Path, email: &str) -> Result<()> {
@@ -597,6 +636,12 @@ pub fn verify_key(profile: &Path, alias: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn supervisor_remembers_only_the_notice_a_run_reported() {
+        let out = "[10:00] credentials something\ncs-renewal-blocked: 101,102\n";
+        assert_eq!(notice_shown(out).as_deref(), Some("101,102"));
+        assert_eq!(notice_shown(""), None);
+    }
     #[test]
     fn renewal_refuses_missing_or_replaced_profile_identity() {
         let d = tempfile::tempdir().unwrap();
