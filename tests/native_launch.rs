@@ -2280,3 +2280,166 @@ fn borrow_pick_names_a_cached_account_and_reports_bad_responses_safely() {
     assert!(!String::from_utf8_lossy(&output.stderr).contains("test-access-aaa"));
     assert!(!borrow_cache(&f).exists());
 }
+
+/// The shared login is `a`'s saved grant, due for renewal, with `a`'s native profile in place.
+fn renewal_due_fixture() -> Fixture {
+    let f = Fixture::new();
+    let expiry = (chrono::Utc::now().timestamp() + 4 * 60 + 30) * 1000;
+    let oauth =
+        json!({"accessToken":"saved-access","refreshToken":"saved-refresh","expiresAt":expiry});
+    fs::write(
+        f.source.join(".credentials.json"),
+        json!({"claudeAiOauth":oauth}).to_string(),
+    )
+    .unwrap();
+    let path = f.data.join("cs/state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["providers"]["claude"]["accounts"]["a"]["data"]["claudeAiOauth"] = oauth;
+    fs::write(path, state.to_string()).unwrap();
+    let profile = f.data.join("cs/profiles/61");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(
+        profile.join(".claude.json"),
+        json!({"oauthAccount":{"emailAddress":"a@x"}}).to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(f.source.join("sessions")).unwrap();
+    f
+}
+
+/// A live process with a Claude session file, standing in for a Claude cs did not start.
+struct OutsideSession(std::process::Child);
+impl OutsideSession {
+    fn start(f: &Fixture, name: &str) -> Self {
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id();
+        fs::write(
+            f.source.join(format!("sessions/{pid}.json")),
+            json!({"pid":pid,"sessionId":format!("root-{name}"),"name":name,"cwd":format!("/work/{name}")})
+                .to_string(),
+        )
+        .unwrap();
+        Self(child)
+    }
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+impl Drop for OutsideSession {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn maintain(f: &Fixture, seen: &str) -> (bool, String, String) {
+    let output = f
+        .command()
+        .args(["native-maintain", "a", "a@x"])
+        .env("CS_RENEWAL_NOTICE_SEEN", seen)
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn shown(stdout: &str) -> String {
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("cs-renewal-blocked: "))
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn blocked_renewal_explains_who_holds_the_login_and_what_to_do() {
+    let f = renewal_due_fixture();
+    let outside = OutsideSession::start(&f, "ENG-5800");
+    let (ok, stdout, stderr) = maintain(&f, "");
+    assert!(!ok);
+    let pid = outside.pid();
+    assert!(
+        stderr.contains(&format!(
+            "cs: account \"a\": credential renewal is paused (your login has not expired, 4m left).\n  \
+             A Claude session that cs did not start is using this account's login, and renewing now would log it out:\n    \
+             pid {pid}  \"ENG-5800\"  /work/ENG-5800\n  \
+             cs renews it by itself once that session exits. To renew now: close it, then run `cs refresh`.\n  \
+             To keep working in it, restart it through cs: `cs run -- --resume root-ENG-5800`.\n"
+        )),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("unmanaged") && !stderr.contains("Error:"),
+        "{stderr}"
+    );
+    assert_eq!(shown(&stdout), pid.to_string());
+    let log = fs::read_to_string(f.data.join("cs/daemon.log")).unwrap();
+    assert!(log.contains(&format!("account \"a\": credential renewal paused, login not expired; in use by Claude sessions cs did not start: pid {pid} (/work/ENG-5800)")), "{log}");
+    for secret in ["saved-access", "saved-refresh"] {
+        assert!(!stderr.contains(secret) && !stdout.contains(secret) && !log.contains(secret));
+    }
+}
+
+#[test]
+fn blocked_renewal_notice_repeats_only_when_the_blocking_sessions_change() {
+    let f = renewal_due_fixture();
+    let first = OutsideSession::start(&f, "first");
+    let (_, stdout, stderr) = maintain(&f, "");
+    assert_eq!(
+        stderr.matches("credential renewal is paused").count(),
+        1,
+        "{stderr}"
+    );
+    let seen = shown(&stdout);
+
+    let (ok, stdout, stderr) = maintain(&f, &seen);
+    assert!(!ok);
+    assert_eq!(stderr, "", "same sessions must not print again");
+    assert_eq!(shown(&stdout), seen);
+
+    let second = OutsideSession::start(&f, "second");
+    let (_, stdout, stderr) = maintain(&f, &seen);
+    assert!(
+        stderr.contains("2 Claude sessions that cs did not start")
+            && stderr.contains(&format!("pid {}  \"first\"", first.pid()))
+            && stderr.contains(&format!("pid {}  \"second\"", second.pid())),
+        "{stderr}"
+    );
+    let log = fs::read_to_string(f.data.join("cs/daemon.log")).unwrap();
+    assert_eq!(log.matches("credential renewal paused").count(), 2, "{log}");
+    assert_ne!(shown(&stdout), seen);
+}
+
+#[test]
+fn claude_started_through_the_t3_shim_does_not_block_renewal() {
+    let f = renewal_due_fixture();
+    let mut managed = f
+        .command()
+        .arg("t3-claude")
+        .env("TEST_WAIT", "yes")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&f.temp.path().join("child.pid"));
+    let managed_pid = managed.id();
+    fs::write(
+        f.source.join(format!("sessions/{managed_pid}.json")),
+        json!({"pid":managed_pid,"sessionId":"root-managed","cwd":"/work/managed"}).to_string(),
+    )
+    .unwrap();
+    let outside = OutsideSession::start(&f, "outside");
+    let (ok, _, stderr) = maintain(&f, "");
+    unsafe { libc::kill(managed_pid as i32, libc::SIGKILL) };
+    managed.wait().unwrap();
+    assert!(!ok);
+    assert!(
+        stderr.contains("A Claude session that cs did not start")
+            && stderr.contains(&format!("pid {}  \"outside\"", outside.pid())),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(&format!("pid {managed_pid}")), "{stderr}");
+}
